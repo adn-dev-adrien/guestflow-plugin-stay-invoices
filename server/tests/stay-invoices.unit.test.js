@@ -156,7 +156,7 @@ test('rule 11 — a transfer reconciled after the invoice exists is joined at th
   assert.equal(t.calls.attachToLedger, 1);
 });
 
-test('rule 11 — cash and cheque have nothing to join', async () => {
+test('rule 11 — cash has nothing to join', async () => {
   const t = setup();
   // Cash taken on the books is a tender of its own; the bare « caisse interne » flag is out of the books and gets no invoice (rule 19).
   t.db.prepare('UPDATE reservations SET depositPaidCash = 0, depositPaid = 1, depositPaidDate = ? WHERE id = 10').run(day(1));

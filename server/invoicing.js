@@ -168,11 +168,11 @@ function createStayInvoicing({
   const routeOf = (payment) => {
     if (payment.method === 'link' && payment.paymentLinkId != null) return 'link';
     if (payment.method === 'card') return 'batch';
-    if (payment.method === 'link' || payment.method === 'transfer') return 'transfer';
+    if (['link', 'transfer', 'cheque'].includes(payment.method)) return 'transfer';
     return 'none';
   };
 
-  /** Rule 11 — joins the PDF to where the money arrived: the provider's credits, the transfer reconciled to the stay, the day's card batch; cash and cheque have nothing to join. */
+  /** Rule 11 — joins the PDF to where the money arrived: the provider's credits, the transfer or cheque reconciled to the stay, the day's card batch; cash has nothing to join. */
   async function join(row, payment) {
     const route = routeOf(payment);
     try {
@@ -194,7 +194,8 @@ function createStayInvoicing({
     const common = { invoiceId: row.qontoInvoiceId, paidOn: payment.paidDate };
     const found = route === 'transfer' ? payments().ledgerAttachmentView(common)
       : payments().attachmentView({ ...common, paymentLinkId: route === 'link' ? payment.paymentLinkId : null, route: route === 'link' ? 'link' : 'batch' });
-    return found || { state: 'pending', creditLabel: route === 'transfer' ? '' : null, ...(route === 'transfer' ? { transfer: true } : {}), parts: [] };
+    const view = found || { state: 'pending', creditLabel: route === 'transfer' ? '' : null, ...(route === 'transfer' ? { transfer: true } : {}), parts: [] };
+    return payment.method === 'cheque' ? { ...view, cheque: true } : view;
   }
 
   /** Rule 10 — a payment undone: its invoice is cancelled in Qonto (when it exists) and recorded as cancelled. */
@@ -249,7 +250,7 @@ function createStayInvoicing({
     return run;
   }
 
-  /** Rule 11 — a transfer reconciled after the invoice exists: joined at the next pass. */
+  /** Rule 11 — a transfer or a cheque reconciled after the invoice exists: joined at the next pass. */
   async function joinIfWaiting(row, payment) {
     if (routeOf(payment) === 'none') return;
     const view = attachmentOf(row, payment);
@@ -404,13 +405,15 @@ function createStayInvoicing({
     }
   }
 
-  /** The hourly job (rule 9): the direct stays with a payment or an active invoice in the last 60 days — a payment whose event was missed, a failed issue, a payment undone, a transfer reconciled since, a mail still to send. */
+  /** The hourly job (rule 9): the direct stays with a payment or an active invoice in the last 60 days — a payment whose event was missed, a failed issue, a payment undone, a transfer reconciled since, a mail still to send — and those whose cheque is banked later than that. */
   async function watch() {
     const since = new Date(now().getTime() - WATCH_DAYS * DAY_MS);
     const from = parisDay(since) > START ? parisDay(since) : START;
     const stays = db.prepare(`SELECT id FROM read_reservations WHERE kind = 'reservation' AND (depositPaidDate >= ? OR balancePaidDate >= ?
       OR complementPaidDate >= ? OR endOfStayComplementPaidDate >= ? OR (midStaySettledNotes IS NOT NULL AND substr(updatedAt, 1, 10) >= ?)
-      OR id IN (SELECT reservationId FROM read_reservation_installments WHERE paid = 1 AND paidDate >= ?))`).all(from, from, from, from, from, from).map((r) => r.id);
+      OR id IN (SELECT reservationId FROM read_reservation_installments WHERE paid = 1 AND paidDate >= ?)
+      OR id IN (SELECT s.reservationId FROM read_payment_settlements s JOIN read_payment_tenders t ON t.settlementId = s.id WHERE t.method = 'cheque' AND t.plannedBankDate >= ?))`)
+      .all(from, from, from, from, from, from, from).map((r) => r.id);
     const open = new Set([...stays, ...model.openStays(since.toISOString())]);
     for (const id of open) await syncStay(id); // eslint-disable-line no-await-in-loop
     await retryMarks();
