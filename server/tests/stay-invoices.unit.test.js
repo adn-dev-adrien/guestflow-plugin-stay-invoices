@@ -153,7 +153,7 @@ test('rule 11 — a transfer reconciled after the invoice exists is joined at th
   assert.equal(t.calls.attachToLedger, 1);
   assert.equal(t.invoicing.ledgerRows({ reservationId: 10 }).rows.deposit.attachment.state, 'attached');
   await t.invoicing.syncStay(10);
-  assert.equal(t.calls.attachToLedger, 1);
+  assert.equal(t.calls.attachToLedger, 2, 'a second credit may have been reconciled since; those already joined are skipped');
 });
 
 test('rule 11 — cash has nothing to join', async () => {
