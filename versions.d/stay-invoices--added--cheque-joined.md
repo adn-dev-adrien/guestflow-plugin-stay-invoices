@@ -1,1 +1,0 @@
-- La facture d'un paiement par chèque est jointe dans Qonto dès le rapprochement du chèque.

@@ -1,1 +1,0 @@
-- Ce qu'un voyageur de plateforme paie directement (compléments, notes de séjour) reçoit sa facture Qonto, depuis le 01/12/2026. Le séjour réglé par la plateforme n'en reçoit pas.
