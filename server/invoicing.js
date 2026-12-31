@@ -1,5 +1,5 @@
 /**
- * The Qonto invoices of a direct stay (specs/accounting/stay-invoices.md): one invoice per payment received, in the guest's name, issued marked paid, joined to the bank
+ * The Qonto invoices of a stay (specs/accounting/stay-invoices.md; what a platform guest pays us directly: specs/accounting/platform-stay-direct-payment-invoices.md): one invoice per payment received, in the guest's name, issued marked paid, joined to the bank
  * credit that carries the money and sent to the guest. The plugin never requires the issuer's plugin: it asks the core for the live issuer, and the stay's payments,
  * the provider's credits and the transfers reconciled to the stay through `core.payments`.
  *
@@ -38,15 +38,22 @@ function createStayInvoicing({
   const propertyName = (stay) => (db.prepare('SELECT name FROM read_properties WHERE id = ?').get(stay.propertyId) || {}).name || '';
   const { isDirectChannel } = sdk.coreModule('platformNameFormat');
 
-  /** Rules 1, 4 — the stay is a direct one that still stands. */
-  const invoiceable = (stay) => Boolean(stay) && stay.kind === 'reservation' && isDirectChannel(stay.platform);
+  const invoiceable = (stay) => Boolean(stay) && stay.kind === 'reservation';
+  const isDirect = (stay) => Boolean(stay) && isDirectChannel(stay.platform);
+  // platform-stay-direct-payment-invoices rules 1-2 — what the guest of a platform stay pays us; the acompte, the solde and the installments are the platform's.
+  // An end-of-stay complement is what the guest bought during the stay: the core answers it without a split, all on the accommodation.
+  const extrasNotNights = (p) => (p.ledgerKey === 'endOfStayComplement'
+    ? { ...p, split: { ...p.split, accommodationCents: 0, optionsCents: p.split.optionsCents + p.split.accommodationCents } } : p);
+  const paidToUs = (key) => key === 'complement' || key === 'endOfStayComplement' || key.startsWith('note-');
 
   /** Every payment of the stay (rule 2), and those that get an invoice: recorded from the start date (rule 4). */
   // An acompte that already has its own invoice is never merged into a « full » payment afterwards (rule 2).
   const allPaymentsOf = (id) => {
     const deposit = model.activeOf(id, 'deposit');
     const apart = deposit && !JSON.parse(deposit.ledgerKeys || '[]').includes('balance');
-    return payments().paidPaymentsOf(id, db, { keepApart: apart ? ['deposit'] : [] });
+    const all = payments().paidPaymentsOf(id, db, { keepApart: apart ? ['deposit'] : [] }).map(extrasNotNights);
+    // Rule 5 of the same spec — each one stands alone: a plain « Facture », with no word of the rest of the stay.
+    return isDirect(stayRow(id)) ? all : all.filter((p) => paidToUs(p.ledgerKey)).map((p) => ({ ...p, kind: 'full' }));
   };
   const invoicedFrom = (list) => list.filter((p) => p.paidDate && p.paidDate >= START);
 
@@ -168,11 +175,11 @@ function createStayInvoicing({
   const routeOf = (payment) => {
     if (payment.method === 'link' && payment.paymentLinkId != null) return 'link';
     if (payment.method === 'card') return 'batch';
-    if (payment.method === 'link' || payment.method === 'transfer') return 'transfer';
+    if (['link', 'transfer', 'cheque'].includes(payment.method)) return 'transfer';
     return 'none';
   };
 
-  /** Rule 11 — joins the PDF to where the money arrived: the provider's credits, the transfer reconciled to the stay, the day's card batch; cash and cheque have nothing to join. */
+  /** Rule 11 — joins the PDF to where the money arrived: the provider's credits, the transfer or cheque reconciled to the stay, the day's card batch; cash has nothing to join. */
   async function join(row, payment) {
     const route = routeOf(payment);
     try {
@@ -194,7 +201,8 @@ function createStayInvoicing({
     const common = { invoiceId: row.qontoInvoiceId, paidOn: payment.paidDate };
     const found = route === 'transfer' ? payments().ledgerAttachmentView(common)
       : payments().attachmentView({ ...common, paymentLinkId: route === 'link' ? payment.paymentLinkId : null, route: route === 'link' ? 'link' : 'batch' });
-    return found || { state: 'pending', creditLabel: route === 'transfer' ? '' : null, ...(route === 'transfer' ? { transfer: true } : {}), parts: [] };
+    const view = found || { state: 'pending', creditLabel: route === 'transfer' ? '' : null, ...(route === 'transfer' ? { transfer: true } : {}), parts: [] };
+    return payment.method === 'cheque' ? { ...view, cheque: true } : view;
   }
 
   /** Rule 10 — a payment undone: its invoice is cancelled in Qonto (when it exists) and recorded as cancelled. */
@@ -224,10 +232,10 @@ function createStayInvoicing({
         if (!invoiceable(stay)) return;
         const all = allPaymentsOf(id);
         const due = invoicedFrom(all);
-        // A payment still paid but kept out of the books (« caisse interne ») never cancels the invoice already issued on it (a pending or failed row has none to protect): only an undone payment does.
-        const internal = new Set(payments().paidPaymentsOf(id, db, { includeInternal: true }).filter((p) => p.internalOnly).flatMap((p) => p.ledgerKeys));
+        // A stay moved to a platform keeps the invoices of its payments still paid. A payment still paid but kept out of the books (« caisse interne ») never cancels the invoice already issued on it (a pending or failed row has none to protect): only an undone payment does.
+        const kept = new Set(payments().paidPaymentsOf(id, db, { includeInternal: true }).filter((p) => p.internalOnly || !isDirect(stay)).flatMap((p) => p.ledgerKeys));
         for (const row of model.activeFor(id)) {
-          if (!due.some((p) => p.ledgerKey === row.ledgerKey) && !(row.state === 'issued' && internal.has(row.ledgerKey))) await cancelRow(row); // eslint-disable-line no-await-in-loop
+          if (!due.some((p) => p.ledgerKey === row.ledgerKey) && !(row.state === 'issued' && kept.has(row.ledgerKey))) await cancelRow(row); // eslint-disable-line no-await-in-loop
         }
         for (const payment of due) {
           let known = model.activeOf(id, payment.ledgerKey);
@@ -249,11 +257,12 @@ function createStayInvoicing({
     return run;
   }
 
-  /** Rule 11 — a transfer reconciled after the invoice exists: joined at the next pass. */
+  /** Rule 11 — a transfer or a cheque reconciled after the invoice exists: joined at the next pass. */
   async function joinIfWaiting(row, payment) {
     if (routeOf(payment) === 'none') return;
-    const view = attachmentOf(row, payment);
-    if (view.state === 'pending') await join(row, payment);
+    const { state } = attachmentOf(row, payment);
+    // A payment may land in several credits, reconciled on different days: the credits already joined are skipped by `attachToLedger`.
+    if (state === 'pending' || (state === 'attached' && routeOf(payment) === 'transfer')) await join(row, payment);
   }
 
   const emailOf = (stay) => String(clientOf(stay).email || '').trim();
@@ -266,6 +275,8 @@ function createStayInvoicing({
     const all = allPaymentsOf(reservationId);
     for (const row of model.activeFor(reservationId)) {
       if (row.state !== 'issued' || row.mailedAt) continue;
+      // The invoice kept on a stay moved to a platform is no longer one to send.
+      if (!all.some((p) => p.ledgerKeys.includes(row.ledgerKey))) continue;
       const first = all[0] && all[0].ledgerKey === row.ledgerKey;
       if (first && now().getTime() - Date.parse(row.issuedAt) < FIRST_MAIL_DELAY_MS) continue;
       try {
@@ -288,7 +299,7 @@ function createStayInvoicing({
     clearTimeout(timer);
     const stay = stayRow(reservationId);
     const none = { files: [], commit: () => {} };
-    if (!invoiceable(stay) || !EMAIL.test(emailOf(stay))) return none;
+    if (!invoiceable(stay) || !isDirect(stay) || !EMAIL.test(emailOf(stay))) return none;
     const first = allPaymentsOf(reservationId)[0];
     const row = first ? model.activeOf(reservationId, first.ledgerKey) : null;
     if (!row || row.state !== 'issued' || row.mailedAt) return none;
@@ -321,7 +332,7 @@ function createStayInvoicing({
     }
   }
 
-  /** Rule 15 — what the fiche says of a payment's invoice, from the server. `null` for a payment that gets none (before the start date, a platform stay). */
+  /** Rule 15 — what the fiche says of a payment's invoice, from the server. `null` for a payment that gets none (before the start date, the platform's own money). */
   function view(row, payment) {
     const issued = row && row.state === 'issued' && row.qontoInvoiceId;
     const refunded = issued && refunds(row.reservationId).length > 0;
@@ -404,13 +415,15 @@ function createStayInvoicing({
     }
   }
 
-  /** The hourly job (rule 9): the direct stays with a payment or an active invoice in the last 60 days — a payment whose event was missed, a failed issue, a payment undone, a transfer reconciled since, a mail still to send. */
+  /** The hourly job (rule 9): the stays with a payment or an active invoice in the last 60 days — a payment whose event was missed, a failed issue, a payment undone, a transfer reconciled since, a mail still to send — and those whose cheque is banked later than that. */
   async function watch() {
     const since = new Date(now().getTime() - WATCH_DAYS * DAY_MS);
     const from = parisDay(since) > START ? parisDay(since) : START;
     const stays = db.prepare(`SELECT id FROM read_reservations WHERE kind = 'reservation' AND (depositPaidDate >= ? OR balancePaidDate >= ?
       OR complementPaidDate >= ? OR endOfStayComplementPaidDate >= ? OR (midStaySettledNotes IS NOT NULL AND substr(updatedAt, 1, 10) >= ?)
-      OR id IN (SELECT reservationId FROM read_reservation_installments WHERE paid = 1 AND paidDate >= ?))`).all(from, from, from, from, from, from).map((r) => r.id);
+      OR id IN (SELECT reservationId FROM read_reservation_installments WHERE paid = 1 AND paidDate >= ?)
+      OR id IN (SELECT s.reservationId FROM read_payment_settlements s JOIN read_payment_tenders t ON t.settlementId = s.id WHERE t.method = 'cheque' AND t.plannedBankDate >= ?))`)
+      .all(from, from, from, from, from, from, from).map((r) => r.id);
     const open = new Set([...stays, ...model.openStays(since.toISOString())]);
     for (const id of open) await syncStay(id); // eslint-disable-line no-await-in-loop
     await retryMarks();

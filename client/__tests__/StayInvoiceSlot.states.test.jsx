@@ -25,7 +25,7 @@ test('a transfer not reconciled yet: it will be joined as soon as it is, with no
   expect(screen.queryByRole('button', { name: 'Réessayer' })).toBeNull();
 });
 
-test('cash or cheque: the invoice is created in Qonto, nothing is joined', () => {
+test('cash: the invoice is created in Qonto, nothing is joined', () => {
   show({ ...base, attachment: { state: null, creditLabel: null, parts: [] } });
   expect(screen.getByText('Facture de solde F-2026-041 créée dans Qonto.')).toBeInTheDocument();
 });
