@@ -41,6 +41,9 @@ function createStayInvoicing({
   const invoiceable = (stay) => Boolean(stay) && stay.kind === 'reservation';
   const isDirect = (stay) => Boolean(stay) && isDirectChannel(stay.platform);
   // platform-stay-direct-payment-invoices rules 1-2 — what the guest of a platform stay pays us; the acompte, the solde and the installments are the platform's.
+  // An end-of-stay complement is what the guest bought during the stay: the core answers it without a split, all on the accommodation.
+  const extrasNotNights = (p) => (p.ledgerKey === 'endOfStayComplement'
+    ? { ...p, split: { ...p.split, accommodationCents: 0, optionsCents: p.split.optionsCents + p.split.accommodationCents } } : p);
   const paidToUs = (key) => key === 'complement' || key === 'endOfStayComplement' || key.startsWith('note-');
 
   /** Every payment of the stay (rule 2), and those that get an invoice: recorded from the start date (rule 4). */
@@ -48,7 +51,7 @@ function createStayInvoicing({
   const allPaymentsOf = (id) => {
     const deposit = model.activeOf(id, 'deposit');
     const apart = deposit && !JSON.parse(deposit.ledgerKeys || '[]').includes('balance');
-    const all = payments().paidPaymentsOf(id, db, { keepApart: apart ? ['deposit'] : [] });
+    const all = payments().paidPaymentsOf(id, db, { keepApart: apart ? ['deposit'] : [] }).map(extrasNotNights);
     // Rule 5 of the same spec — each one stands alone: a plain « Facture », with no word of the rest of the stay.
     return isDirect(stayRow(id)) ? all : all.filter((p) => paidToUs(p.ledgerKey)).map((p) => ({ ...p, kind: 'full' }));
   };
@@ -272,6 +275,8 @@ function createStayInvoicing({
     const all = allPaymentsOf(reservationId);
     for (const row of model.activeFor(reservationId)) {
       if (row.state !== 'issued' || row.mailedAt) continue;
+      // The invoice kept on a stay moved to a platform is no longer one to send.
+      if (!all.some((p) => p.ledgerKeys.includes(row.ledgerKey))) continue;
       const first = all[0] && all[0].ledgerKey === row.ledgerKey;
       if (first && now().getTime() - Date.parse(row.issuedAt) < FIRST_MAIL_DELAY_MS) continue;
       try {

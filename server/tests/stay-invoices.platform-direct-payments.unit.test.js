@@ -18,6 +18,8 @@ test('rules 1, 2, 5 — complements and notes are invoiced, each alone; the acom
   const headers = t.issued.map((r) => r.header);
   assert.ok(headers.some((h) => h.startsWith('Facture · Note de séjour · Séjour 202610002')), headers.join('\n'));
   assert.ok(t.issued.every((r) => r.items.every((i) => !i.description.includes('Total du séjour'))));
+  const cleaning = t.issued.find((r) => r.expectedTotalCents === 12200);
+  assert.deepEqual(cleaning.items.map((i) => [i.title, i.amountCents]), [['Options', 12200]], 'never billed as nights: the platform sold those');
   assert.deepEqual(Object.keys(t.invoicing.ledgerRows({ reservationId: 10 }).rows).sort(), ['complement', 'endOfStayComplement', 'note-1']);
 });
 
@@ -39,12 +41,15 @@ test('rule 10 — an undone complement cancels its invoice', async () => {
   assert.deepEqual(rowsOf(t).map(([key]) => key), ['complement', 'note-1']);
 });
 
-test('a direct stay moved to a platform keeps the invoice already issued on its acompte', async () => {
-  const t = setup();
+test('a direct stay moved to a platform keeps the invoice already issued on its acompte, and does not mail it', async () => {
+  const t = setup({ mailAuto: true });
   payDeposit(t.db);
   await t.invoicing.syncStay(10);
   t.db.prepare("UPDATE reservations SET platform = 'Airbnb' WHERE id = 10").run();
   await t.invoicing.syncStay(10);
+  t.clock.advance(3600 * 1000);
+  await t.invoicing.watch();
+  assert.equal(t.mailed.length, 0);
   assert.equal(t.cancelled.length, 0);
   assert.equal(t.model.activeOf(10, 'deposit').state, 'issued');
 });
